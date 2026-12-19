@@ -586,25 +586,21 @@ func TestSingleflightKey(t *testing.T) {
 		input    Key
 		expected string
 	}{
-		// 1. Hot Path: Strings
-		{name: "string key", input: "cache-key-1", expected: "cache-key-1"},
-		{name: "empty string key", input: "", expected: ""},
-
-		// 2. Secondary Path: Signed Integers
+		// Signed Integers
 		{name: "int key", input: int(-42), expected: "int:-42"},
 		{name: "int64 key", input: int64(123456789), expected: "int64:123456789"},
 		{name: "int32 key", input: int32(100), expected: "int32:100"},
 		{name: "int16 key", input: int16(-32000), expected: "int16:-32000"},
 		{name: "int8 key", input: int8(-128), expected: "int8:-128"},
 
-		// 2. Secondary Path: Unsigned Integers
+		// Unsigned Integers
 		{name: "uint key", input: uint(42), expected: "uint:42"},
 		{name: "uint64 key", input: uint64(9876543210), expected: "uint64:9876543210"},
 		{name: "uint32 key", input: uint32(200), expected: "uint32:200"},
 		{name: "uint16 key", input: uint16(65000), expected: "uint16:65000"},
 		{name: "uint8 key", input: uint8(255), expected: "uint8:255"},
 
-		// 3. Fallback: Custom Structs / Complex Types
+		// Fallback: Custom Structs / Complex Types
 		{name: "custom struct key", input: customKey{ID: 10}, expected: "cache.customKey:{10}"},
 	}
 
@@ -615,6 +611,27 @@ func TestSingleflightKey(t *testing.T) {
 				t.Errorf("singleflightKey(%v) = %q; want %q", tt.input, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestSingleflightGroupSeparation(t *testing.T) {
+	c := newLocalCache()
+
+	// String keys use their own group with the key itself.
+	g, k := c.singleflightGroup("cache-key-1")
+	if g != &c.loadGroupString || k != "cache-key-1" {
+		t.Errorf("string key group = %p, %q; want loadGroupString, %q", g, k, "cache-key-1")
+	}
+
+	// A string key that looks like an encoded int key must not coalesce
+	// with that int key.
+	gs, ks := c.singleflightGroup("int:1")
+	gi, ki := c.singleflightGroup(int(1))
+	if ks != ki {
+		t.Fatalf("expected encoded keys to match for this test, got %q and %q", ks, ki)
+	}
+	if gs == gi {
+		t.Errorf("string %q and int(1) share a singleflight group; loads would wrongly coalesce", ks)
 	}
 }
 

@@ -1,11 +1,12 @@
 package cache
 
 // This file mixes two hash algorithms deliberately:
-//   - Numeric/pointer keys use inline FNV-1a (hashU64/hashU32). The result
-//     is only ever reduced to the low 2 bits for segment selection (see
-//     cache.segment in policy.go), so avalanche quality beyond that is
-//     irrelevant, and hashing raw integers avoids the byte-conversion
-//     XXH3's []byte/string API would require.
+//   - Numeric/pointer keys use a splitmix64 finalizer (hashU64/hashU32):
+//     two multiplies with full avalanche, so the low bits used for
+//     segment selection (see cache.segment in policy.go) and the high
+//     bits consumed by the TinyLFU sketch are both well distributed,
+//     including for sequential integer keys. It replaces an inline
+//     FNV-1a loop of eight dependent xor-multiply steps.
 //   - String keys use XXH3-64 (hashString), since it consistently beats
 //     FNV-1a's byte-at-a-time loop across the observed key size range:
 //     16B ~3.0x, 32B ~3.9x, 64B ~4.7x, 128B ~6.3x faster, both allocation-free.
@@ -24,9 +25,12 @@ type Hash interface {
 
 // sum calculates hash value of the given key.
 func sum(k interface{}) uint64 {
+	// Exact builtin types first: they cannot implement Hash, so checking
+	// them before the interface case is behavior-preserving and avoids an
+	// interface type-assertion on the common paths.
 	switch h := k.(type) {
-	case Hash:
-		return h.Sum64()
+	case string:
+		return hashString(h)
 	case int:
 		return hashU64(uint64(h))
 	case int8:
@@ -58,8 +62,8 @@ func sum(k interface{}) uint64 {
 			return 1
 		}
 		return 0
-	case string:
-		return hashString(h)
+	case Hash:
+		return h.Sum64()
 	}
 	// TODO: complex64 and complex128
 	if h, ok := hashPointer(k); ok {
@@ -69,48 +73,17 @@ func sum(k interface{}) uint64 {
 	return 0
 }
 
-const (
-	fnvOffset uint64 = 14695981039346656037
-	fnvPrime  uint64 = 1099511628211
-)
-
+// hashU64 is the splitmix64 finalizer. Adding the golden-gamma constant
+// first keeps small sequential inputs (and 0) well spread.
 func hashU64(v uint64) uint64 {
-	// Inline code from hash/fnv to reduce memory allocations
-	h := fnvOffset
-	// for i := uint(0); i < 64; i += 8 {
-	// 	h ^= (v >> i) & 0xFF
-	// 	h *= fnvPrime
-	// }
-	h ^= (v >> 0) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 8) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 16) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 24) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 32) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 40) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 48) & 0xFF
-	h *= fnvPrime
-	h ^= (v >> 56) & 0xFF
-	h *= fnvPrime
-	return h
+	v += 0x9e3779b97f4a7c15
+	v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9
+	v = (v ^ (v >> 27)) * 0x94d049bb133111eb
+	return v ^ (v >> 31)
 }
 
 func hashU32(v uint32) uint64 {
-	h := fnvOffset
-	h ^= uint64(v>>0) & 0xFF
-	h *= fnvPrime
-	h ^= uint64(v>>8) & 0xFF
-	h *= fnvPrime
-	h ^= uint64(v>>16) & 0xFF
-	h *= fnvPrime
-	h ^= uint64(v>>24) & 0xFF
-	h *= fnvPrime
-	return h
+	return hashU64(uint64(v))
 }
 
 // hashString calculates hash value using XXH3-64, which outperforms FNV-1a

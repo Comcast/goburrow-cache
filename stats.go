@@ -84,44 +84,55 @@ type StatsCounter interface {
 	Snapshot(*Stats)
 }
 
-// statsCounter is a simple implementation of StatsCounter.
+// statsCounter is a simple implementation of StatsCounter. Hit and miss
+// counters are padded onto separate cache lines: every request atomically
+// increments one of them, and sharing a line made readers on different
+// cores bounce it between them. The colder counters share a third line.
 type statsCounter struct {
-	Stats
+	hitCount  uint64
+	_         [56]byte
+	missCount uint64
+	_         [56]byte
+
+	loadSuccessCount uint64
+	loadErrorCount   uint64
+	totalLoadTime    int64 // nanoseconds
+	evictionCount    uint64
 }
 
 // RecordHits increases HitCount atomically.
 func (s *statsCounter) RecordHits(count uint64) {
-	atomic.AddUint64(&s.Stats.HitCount, count)
+	atomic.AddUint64(&s.hitCount, count)
 }
 
 // RecordMisses increases MissCount atomically.
 func (s *statsCounter) RecordMisses(count uint64) {
-	atomic.AddUint64(&s.Stats.MissCount, count)
+	atomic.AddUint64(&s.missCount, count)
 }
 
 // RecordLoadSuccess increases LoadSuccessCount atomically.
 func (s *statsCounter) RecordLoadSuccess(loadTime time.Duration) {
-	atomic.AddUint64(&s.Stats.LoadSuccessCount, 1)
-	atomic.AddInt64((*int64)(&s.Stats.TotalLoadTime), int64(loadTime))
+	atomic.AddUint64(&s.loadSuccessCount, 1)
+	atomic.AddInt64(&s.totalLoadTime, int64(loadTime))
 }
 
 // RecordLoadError increases LoadErrorCount atomically.
 func (s *statsCounter) RecordLoadError(loadTime time.Duration) {
-	atomic.AddUint64(&s.Stats.LoadErrorCount, 1)
-	atomic.AddInt64((*int64)(&s.Stats.TotalLoadTime), int64(loadTime))
+	atomic.AddUint64(&s.loadErrorCount, 1)
+	atomic.AddInt64(&s.totalLoadTime, int64(loadTime))
 }
 
 // RecordEviction increases EvictionCount atomically.
 func (s *statsCounter) RecordEviction() {
-	atomic.AddUint64(&s.Stats.EvictionCount, 1)
+	atomic.AddUint64(&s.evictionCount, 1)
 }
 
 // Snapshot copies current stats to t.
 func (s *statsCounter) Snapshot(t *Stats) {
-	t.HitCount = atomic.LoadUint64(&s.HitCount)
-	t.MissCount = atomic.LoadUint64(&s.MissCount)
-	t.LoadSuccessCount = atomic.LoadUint64(&s.LoadSuccessCount)
-	t.LoadErrorCount = atomic.LoadUint64(&s.LoadErrorCount)
-	t.TotalLoadTime = time.Duration(atomic.LoadInt64((*int64)(&s.TotalLoadTime)))
-	t.EvictionCount = atomic.LoadUint64(&s.EvictionCount)
+	t.HitCount = atomic.LoadUint64(&s.hitCount)
+	t.MissCount = atomic.LoadUint64(&s.missCount)
+	t.LoadSuccessCount = atomic.LoadUint64(&s.loadSuccessCount)
+	t.LoadErrorCount = atomic.LoadUint64(&s.loadErrorCount)
+	t.TotalLoadTime = time.Duration(atomic.LoadInt64(&s.totalLoadTime))
+	t.EvictionCount = atomic.LoadUint64(&s.evictionCount)
 }
