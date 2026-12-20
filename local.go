@@ -425,6 +425,13 @@ func (c *localCache) access(en *entry) {
 	c.accessQueue.access(en)
 }
 
+// loadResult wraps a loaded value so coalesced callers can claim the
+// insert and load-success record exactly once (see load).
+type loadResult struct {
+	value   Value
+	claimed int32 // atomic
+}
+
 // load uses current loader to synchronously retrieve value for k and adds new
 // entry to the cache only if loader returns a nil error.
 // h is the pre-computed hash of k from the caller, passed to avoid recomputing it.
@@ -434,9 +441,17 @@ func (c *localCache) load(k Key, h uint64) (Value, error) {
 	}
 	start := currentTime()
 	// Coalesce concurrent loads for the same key to avoid thundering herd.
+	// The result wrapper lets exactly one of the coalesced callers claim
+	// the insert and the load-success record; checking the cache instead
+	// races, because several waiters can observe "not inserted yet"
+	// before any of them inserts.
 	group, groupKey := c.singleflightGroup(k)
-	v, err, shared := group.Do(groupKey, func() (interface{}, error) {
-		return c.loader(k)
+	result, err, shared := group.Do(groupKey, func() (interface{}, error) {
+		v, err := c.loader(k)
+		if err != nil {
+			return nil, err
+		}
+		return &loadResult{value: v}, nil
 	})
 	now := currentTime()
 	loadTime := now.Sub(start)
@@ -444,14 +459,12 @@ func (c *localCache) load(k Key, h uint64) (Value, error) {
 		c.stats.RecordLoadError(loadTime)
 		return nil, err
 	}
-	if shared {
-		// Another caller sharing this load may already have inserted the
-		// value. If so, skip the duplicate entry allocation, write event,
-		// and load-success record: the load is counted once, by whichever
-		// caller inserted it.
-		if en := c.cache.get(k, h); en != nil && !en.getInvalidated() {
-			return v, nil
-		}
+	res := result.(*loadResult)
+	v := res.value
+	if !atomic.CompareAndSwapInt32(&res.claimed, 0, 1) {
+		// Another caller sharing this load is inserting the value and
+		// recording the load success.
+		return v, nil
 	}
 	nowNano := now.UnixNano()
 	en := newEntry(k, v, h)
@@ -460,6 +473,13 @@ func (c *localCache) load(k Key, h uint64) (Value, error) {
 	if c.cap == 0 || c.cache.len() < c.cap {
 		cen := c.cache.getOrSet(en)
 		if cen != nil {
+			if shared {
+				// An entry appeared while the load was in flight (for
+				// example a racing Put). Do not overwrite it; the load
+				// still counts once, here.
+				c.stats.RecordLoadSuccess(loadTime)
+				return v, nil
+			}
 			cen.setValue(v)
 			c.setEntryWriteTime(cen, nowNano)
 			en = cen
