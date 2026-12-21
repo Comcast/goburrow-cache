@@ -141,7 +141,7 @@ func (c *localCache) GetIfPresent(k Key) (Value, bool) {
 		c.stats.RecordMisses(1)
 		return nil, false
 	}
-	now := c.nowNano(c.needAccessTime || c.expireAfterWrite > 0)
+	now := c.nowNanoIfNeeded(c.needAccessTime || c.expireAfterWrite > 0)
 	if c.isExpired(en, now) {
 		c.sendEvent(eventDelete, en)
 		c.stats.RecordMisses(1)
@@ -157,7 +157,7 @@ func (c *localCache) GetIfPresent(k Key) (Value, bool) {
 func (c *localCache) Put(k Key, v Value) {
 	h := sum(k)
 	en := c.cache.get(k, h)
-	now := c.nowNano(c.needWriteTime || c.needAccessTime)
+	now := c.nowNanoIfNeeded(c.needWriteTime || c.needAccessTime)
 	if en == nil {
 		en = newEntry(k, v, h)
 		c.setEntryWriteTime(en, now)
@@ -208,7 +208,7 @@ func (c *localCache) Get(k Key) (Value, error) {
 		return c.load(k, h)
 	}
 	// Check if this entry needs to be refreshed
-	now := c.nowNano(c.needAccessTime || c.expireAfterWrite > 0)
+	now := c.nowNanoIfNeeded(c.needAccessTime || c.expireAfterWrite > 0)
 	if c.isExpired(en, now) {
 		if c.loader == nil {
 			c.sendEvent(eventDelete, en)
@@ -604,9 +604,9 @@ func (c *localCache) expireEntries() {
 	}
 }
 
-// nowNano returns the current time in Unix nanoseconds, or 0 without
+// nowNanoIfNeeded returns the current time in Unix nanoseconds, or 0 without
 // reading the clock when the caller does not need a timestamp.
-func (c *localCache) nowNano(needed bool) int64 {
+func (c *localCache) nowNanoIfNeeded(needed bool) int64 {
 	if !needed {
 		return 0
 	}
