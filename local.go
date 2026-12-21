@@ -86,7 +86,7 @@ type localCache struct {
 
 	// for closing routines created by this cache.
 	// closing is read by every event sender; keep it on its own cache line.
-	closing int32
+	closing atomic.Bool
 	_       [60]byte
 	closeWG sync.WaitGroup
 }
@@ -124,7 +124,7 @@ func (c *localCache) init() {
 // Close implements io.Closer and always returns a nil error.
 // Caller would ensure the cache is not being used (reading and writing) before closing.
 func (c *localCache) Close() error {
-	if atomic.CompareAndSwapInt32(&c.closing, 0, 1) {
+	if c.closing.CompareAndSwap(false, true) {
 		// Do not close events channel to avoid panic when cache is still being used.
 		c.events <- entryEvent{nil, eventClose}
 		// Wait for the goroutine to close this channel
@@ -378,7 +378,7 @@ func (c *localCache) processEntries() {
 
 // sendEvent sends event only when the cache is not closing/closed.
 func (c *localCache) sendEvent(typ event, en *entry) {
-	if atomic.LoadInt32(&c.closing) == 0 {
+	if !c.closing.Load() {
 		c.events <- entryEvent{en, typ}
 	}
 }
