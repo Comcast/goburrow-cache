@@ -20,6 +20,18 @@ func sumSplitmix32(v uint32) uint64 {
 	return sumSplitmix64(uint64(v))
 }
 
+// TestHashU64KnownVectors pins hashU64 to the published SplitMix64 output
+// sequence (seed 0), so a typo shared with sumSplitmix64 cannot go unnoticed.
+func TestHashU64KnownVectors(t *testing.T) {
+	const gamma = 0x9e3779b97f4a7c15
+	want := []uint64{0xe220a8397b1dcdaf, 0x6e789e6aa1b965f4, 0x06c45d188009454f}
+	for i, w := range want {
+		if got := hashU64(uint64(i) * gamma); got != w {
+			t.Errorf("hashU64(%d*gamma) = 0x%x, want 0x%x", i, got, w)
+		}
+	}
+}
+
 func TestSum(t *testing.T) {
 	var tests = []struct {
 		k interface{}
