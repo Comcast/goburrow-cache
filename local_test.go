@@ -79,6 +79,65 @@ func TestCache(t *testing.T) {
 	}
 }
 
+func TestCacheNumericKeys(t *testing.T) {
+	c := New()
+	defer c.Close()
+
+	tests := []struct {
+		name  string
+		key   Key
+		value Value
+	}{
+		{"int", int(1), "int"},
+		{"int8", int8(1), "int8"},
+		{"int16", int16(1), "int16"},
+		{"int32", int32(1), "int32"},
+		{"int64", int64(1), "int64"},
+		{"uint", uint(1), "uint"},
+		{"uint8", uint8(1), "uint8"},
+		{"uint16", uint16(1), "uint16"},
+		{"uint32", uint32(1), "uint32"},
+		{"uint64", uint64(1), "uint64"},
+		{"uintptr", uintptr(1), "uintptr"},
+		{"float32", float32(1.5), "float32"},
+		{"float64", float64(1.5), "float64"},
+	}
+
+	for _, tt := range tests {
+		c.Put(tt.key, tt.value)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := c.GetIfPresent(tt.key)
+			if !ok {
+				t.Fatalf("key %T(%v) was not found", tt.key, tt.key)
+			}
+			if got != tt.value {
+				t.Fatalf("GetIfPresent(%T(%v)) = %v, want %v", tt.key, tt.key, got, tt.value)
+			}
+		})
+	}
+}
+
+func TestCacheSequentialIntegerKeys(t *testing.T) {
+	c := New()
+	defer c.Close()
+
+	const n = 1024
+	for i := 0; i < n; i++ {
+		c.Put(i, i*2)
+	}
+	for i := 0; i < n; i++ {
+		got, ok := c.GetIfPresent(i)
+		if !ok {
+			t.Fatalf("key %d was not found", i)
+		}
+		if got != i*2 {
+			t.Fatalf("GetIfPresent(%d) = %v, want %d", i, got, i*2)
+		}
+	}
+}
+
 func TestMaximumSize(t *testing.T) {
 	max := 10
 	wg := sync.WaitGroup{}
