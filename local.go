@@ -631,20 +631,6 @@ func (c *localCache) isExpired(en *entry, now int64) bool {
 	return false
 }
 
-func (c *localCache) needRefresh(en *entry, now int64) bool {
-	if en.getLoading() {
-		return false
-	}
-	if c.refreshAfterWrite > 0 {
-		tm := en.getWriteTime()
-		if tm > 0 && tm < now-int64(c.refreshAfterWrite) {
-			// writeTime + refresh passed
-			return true
-		}
-	}
-	return false
-}
-
 // setEntryAccessTime sets access time if needed. now is in Unix nanoseconds.
 func (c *localCache) setEntryAccessTime(en *entry, now int64) {
 	if c.needAccessTime {
