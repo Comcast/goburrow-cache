@@ -4,11 +4,12 @@ import (
 	"container/list"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 const (
 	// Number of cache data store will be 2 ^ concurrencyLevel.
-	concurrencyLevel = 2
+	concurrencyLevel = 4
 	segmentCount     = 1 << concurrencyLevel
 	segmentMask      = segmentCount - 1
 )
@@ -118,10 +119,20 @@ type entryEvent struct {
 	event event
 }
 
+// cacheSegment is one shard of the entry store, padded to a full cache
+// line so concurrent writers to different segments do not false-share.
+type cacheSegment struct {
+	sync.Map // map[Key]*entry
+	_        [64 - unsafe.Sizeof(sync.Map{})%64]byte
+}
+
 // cache is a data structure for cache entries.
 type cache struct {
-	size int64                  // Access atomically - must be aligned on 32-bit
-	segs [segmentCount]sync.Map // map[Key]*entry
+	size int64 // Access atomically - must be aligned on 32-bit
+	// size is updated on every insert/delete and read on every Put/load;
+	// keep it on its own cache line, away from the segment maps.
+	_    [56]byte
+	segs [segmentCount]cacheSegment
 }
 
 func (c *cache) get(k Key, h uint64) *entry {
@@ -163,7 +174,7 @@ func (c *cache) walk(fn func(*entry)) {
 }
 
 func (c *cache) segment(h uint64) *sync.Map {
-	return &c.segs[h&segmentMask]
+	return &c.segs[h&segmentMask].Map
 }
 
 // policy is a cache policy.

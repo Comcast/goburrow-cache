@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -114,6 +115,111 @@ func BenchmarkLoadingCacheConcurrentMiss(b *testing.B) {
 		c.Close()
 	}
 	b.ReportMetric(float64(loaderCalls)/float64(b.N), "loader-calls/op")
+}
+
+// BenchmarkZipfStringKeys is BenchmarkZipf with string keys, so the XXH3
+// string hashing path is measured at cache level, not just in isolation.
+// Keys and the access sequence are pre-generated outside the timed loop;
+// goroutines claim the sequence in chunks to avoid a shared channel or a
+// contended atomic per operation.
+func BenchmarkZipfStringKeys(b *testing.B) {
+	items := testMaxSize * 10
+	keys := make([]string, items)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("cache-key-%05d", i)
+	}
+	const sequenceLen = 1 << 20
+	sequence := make([]int, sequenceLen)
+	// Zipf's max is inclusive, hence items-1.
+	g := synthetic.Zipf(0, items-1, 1.01)
+	for i := range sequence {
+		sequence[i] = g.Int()
+	}
+
+	c := New(WithMaximumSize(testMaxSize))
+	defer c.Close()
+	if b.N > benchmarkThreshold {
+		defer printStats(b, c, time.Now())
+	}
+
+	var next uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		const chunk = 1024
+		i := int(atomic.AddUint64(&next, chunk)) - chunk
+		end := i + chunk
+		for pb.Next() {
+			if i >= end {
+				i = int(atomic.AddUint64(&next, chunk)) - chunk
+				end = i + chunk
+			}
+			k := keys[sequence[i&(sequenceLen-1)]]
+			i++
+			if _, ok := c.GetIfPresent(k); !ok {
+				c.Put(k, k)
+			}
+		}
+	})
+}
+
+// BenchmarkHitOnlyParallel measures pure hit throughput on a pre-populated
+// cache: no misses, no puts, no evictions. It exposes how hit throughput
+// scales with goroutine count (run with -cpu=1,2,4,...), which is where
+// the single event-consumer goroutine and stats counters show up.
+func BenchmarkHitOnlyParallel(b *testing.B) {
+	b.Run("IntKeys", func(b *testing.B) {
+		keys := make([]int, testMaxSize)
+		for i := range keys {
+			keys[i] = i
+		}
+		benchmarkHitOnly(b, keys)
+	})
+	b.Run("StringKeys", func(b *testing.B) {
+		keys := make([]string, testMaxSize)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("cache-key-%05d", i)
+		}
+		benchmarkHitOnly(b, keys)
+	})
+}
+
+func benchmarkHitOnly[K comparable](b *testing.B, keys []K) {
+	var inserted int64
+	c := New(WithMaximumSize(2*len(keys)),
+		withInsertionListener(func(Key, Value) {
+			atomic.AddInt64(&inserted, 1)
+		}))
+	defer c.Close()
+	for i, k := range keys {
+		c.Put(k, i)
+	}
+	// Wait for the consumer to drain the insertion events so the timed
+	// loop starts from a quiet queue.
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt64(&inserted) < int64(len(keys)) {
+		if time.Now().After(deadline) {
+			b.Fatal("timed out waiting for cache to populate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var seed uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		// Stagger starting offsets so goroutines do not march in lockstep
+		// over the same keys.
+		i := int(atomic.AddUint64(&seed, 97))
+		for pb.Next() {
+			k := keys[i&(len(keys)-1)]
+			i++
+			if _, ok := c.GetIfPresent(k); !ok {
+				b.Error("expected hit, got miss")
+				return
+			}
+		}
+	})
 }
 
 func printStats(b *testing.B, c Cache, start time.Time) {

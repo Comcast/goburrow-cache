@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -75,6 +76,65 @@ func TestCache(t *testing.T) {
 	size := c.Size()
 	if size != len(data) {
 		t.Fatalf("unexpected size: %v, want: %v", size, len(data))
+	}
+}
+
+func TestCacheNumericKeys(t *testing.T) {
+	c := New()
+	defer c.Close()
+
+	tests := []struct {
+		name  string
+		key   Key
+		value Value
+	}{
+		{"int", int(1), "int"},
+		{"int8", int8(1), "int8"},
+		{"int16", int16(1), "int16"},
+		{"int32", int32(1), "int32"},
+		{"int64", int64(1), "int64"},
+		{"uint", uint(1), "uint"},
+		{"uint8", uint8(1), "uint8"},
+		{"uint16", uint16(1), "uint16"},
+		{"uint32", uint32(1), "uint32"},
+		{"uint64", uint64(1), "uint64"},
+		{"uintptr", uintptr(1), "uintptr"},
+		{"float32", float32(1.5), "float32"},
+		{"float64", float64(1.5), "float64"},
+	}
+
+	for _, tt := range tests {
+		c.Put(tt.key, tt.value)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := c.GetIfPresent(tt.key)
+			if !ok {
+				t.Fatalf("key %T(%v) was not found", tt.key, tt.key)
+			}
+			if got != tt.value {
+				t.Fatalf("GetIfPresent(%T(%v)) = %v, want %v", tt.key, tt.key, got, tt.value)
+			}
+		})
+	}
+}
+
+func TestCacheSequentialIntegerKeys(t *testing.T) {
+	c := New()
+	defer c.Close()
+
+	const n = 1024
+	for i := 0; i < n; i++ {
+		c.Put(i, i*2)
+	}
+	for i := 0; i < n; i++ {
+		got, ok := c.GetIfPresent(i)
+		if !ok {
+			t.Fatalf("key %d was not found", i)
+		}
+		if got != i*2 {
+			t.Fatalf("GetIfPresent(%d) = %v, want %d", i, got, i*2)
+		}
 	}
 }
 
@@ -586,25 +646,21 @@ func TestSingleflightKey(t *testing.T) {
 		input    Key
 		expected string
 	}{
-		// 1. Hot Path: Strings
-		{name: "string key", input: "cache-key-1", expected: "cache-key-1"},
-		{name: "empty string key", input: "", expected: ""},
-
-		// 2. Secondary Path: Signed Integers
+		// Signed Integers
 		{name: "int key", input: int(-42), expected: "int:-42"},
 		{name: "int64 key", input: int64(123456789), expected: "int64:123456789"},
 		{name: "int32 key", input: int32(100), expected: "int32:100"},
 		{name: "int16 key", input: int16(-32000), expected: "int16:-32000"},
 		{name: "int8 key", input: int8(-128), expected: "int8:-128"},
 
-		// 2. Secondary Path: Unsigned Integers
+		// Unsigned Integers
 		{name: "uint key", input: uint(42), expected: "uint:42"},
 		{name: "uint64 key", input: uint64(9876543210), expected: "uint64:9876543210"},
 		{name: "uint32 key", input: uint32(200), expected: "uint32:200"},
 		{name: "uint16 key", input: uint16(65000), expected: "uint16:65000"},
 		{name: "uint8 key", input: uint8(255), expected: "uint8:255"},
 
-		// 3. Fallback: Custom Structs / Complex Types
+		// Fallback: Custom Structs / Complex Types
 		{name: "custom struct key", input: customKey{ID: 10}, expected: "cache.customKey:{10}"},
 	}
 
@@ -615,6 +671,287 @@ func TestSingleflightKey(t *testing.T) {
 				t.Errorf("singleflightKey(%v) = %q; want %q", tt.input, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestSingleflightGroupSeparation(t *testing.T) {
+	c := newLocalCache()
+
+	// String keys use their own group with the key itself.
+	g, k := c.singleflightGroup("cache-key-1")
+	if g != &c.loadGroupString || k != "cache-key-1" {
+		t.Errorf("string key group = %p, %q; want loadGroupString, %q", g, k, "cache-key-1")
+	}
+
+	// A string key that looks like an encoded int key must not coalesce
+	// with that int key.
+	gs, ks := c.singleflightGroup("int:1")
+	gi, ki := c.singleflightGroup(int(1))
+	if ks != ki {
+		t.Fatalf("expected encoded keys to match for this test, got %q and %q", ks, ki)
+	}
+	if gs == gi {
+		t.Errorf("string %q and int(1) share a singleflight group; loads would wrongly coalesce", ks)
+	}
+}
+
+// waitForTest fails the test if done is not closed within the timeout.
+// The timeout is only a deadlock guard; synchronization is via channels.
+func waitForTest(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// TestCloseProcessesQueuedEventsInOrder queues more write events than one
+// processEntries batch, then closes the cache. Every queued insertion must
+// be processed, in send order, before Close returns and removes entries.
+func TestCloseProcessesQueuedEventsInOrder(t *testing.T) {
+	type callback struct {
+		kind string
+		key  int
+	}
+	var mu sync.Mutex
+	var callbacks []callback
+	record := func(kind string) Func {
+		return func(k Key, v Value) {
+			mu.Lock()
+			callbacks = append(callbacks, callback{kind, k.(int)})
+			mu.Unlock()
+		}
+	}
+	c := New(withInsertionListener(record("insert")),
+		WithRemovalListener(record("remove")))
+
+	const n = eventBatchMax + 44
+	for i := 0; i < n; i++ {
+		c.Put(i, i)
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		c.Close()
+	}()
+	waitForTest(t, closed, "cache Close")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(callbacks) != 2*n {
+		t.Fatalf("unexpected callback count: %d, want %d", len(callbacks), 2*n)
+	}
+	// All insertions come first, in the order the Puts were sent; the
+	// removals from Close follow (their relative order is policy order).
+	for i := 0; i < n; i++ {
+		if callbacks[i].kind != "insert" || callbacks[i].key != i {
+			t.Fatalf("callback %d = %+v, want insert of %d", i, callbacks[i], i)
+		}
+	}
+	removed := make(map[int]bool, n)
+	for _, cb := range callbacks[n:] {
+		if cb.kind != "remove" {
+			t.Fatalf("unexpected callback after insertions: %+v", cb)
+		}
+		removed[cb.key] = true
+	}
+	if len(removed) != n {
+		t.Fatalf("removed %d distinct keys, want %d", len(removed), n)
+	}
+}
+
+// TestFullEventBufferDoesNotDeadlock blocks the consumer in the first
+// insertion callback, fills the event channel completely so senders block,
+// then releases the consumer. All events must drain in order and Close
+// must return.
+func TestFullEventBufferDoesNotDeadlock(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseConsumer := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseConsumer()
+
+	var mu sync.Mutex
+	var inserted []int
+	c := New(withInsertionListener(func(k Key, v Value) {
+		mu.Lock()
+		inserted = append(inserted, k.(int))
+		mu.Unlock()
+		if k.(int) == 0 {
+			close(entered)
+			<-release
+		}
+	})).(*localCache)
+
+	c.Put(0, 0)
+	waitForTest(t, entered, "consumer to block in insertion callback")
+
+	// More puts than the channel can hold: the sender goroutine blocks in
+	// sendEvent once the buffer is full.
+	n := chanBufSize + 128
+	putsDone := make(chan struct{})
+	go func() {
+		defer close(putsDone)
+		for i := 1; i < n; i++ {
+			c.Put(i, i)
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(c.events) < chanBufSize {
+		select {
+		case <-putsDone:
+			t.Fatal("puts finished without filling the event buffer")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("event buffer never filled: len=%d, want %d", len(c.events), chanBufSize)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	releaseConsumer()
+	waitForTest(t, putsDone, "blocked puts to drain")
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		c.Close()
+	}()
+	waitForTest(t, closed, "cache Close")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(inserted) != n {
+		t.Fatalf("inserted %d entries, want %d", len(inserted), n)
+	}
+	for i, k := range inserted {
+		if k != i {
+			t.Fatalf("insertion %d was key %d, want in-order %d", i, k, i)
+		}
+	}
+}
+
+// TestCoalescedLoadCountsOneSuccess checks that a thundering herd on one
+// missing key runs the loader once and records exactly one load success,
+// not one per waiting caller.
+func TestCoalescedLoadCountsOneSuccess(t *testing.T) {
+	var loaderCalls int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	loader := func(k Key) (Value, error) {
+		atomic.AddInt32(&loaderCalls, 1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return "value", nil
+	}
+	c := NewLoadingCache(loader)
+	defer c.Close()
+
+	const herd = 50
+	var ready, done sync.WaitGroup
+	ready.Add(herd)
+	done.Add(herd)
+	errs := make(chan error, herd)
+	for i := 0; i < herd; i++ {
+		go func() {
+			defer done.Done()
+			ready.Done()
+			v, err := c.Get("shared-key")
+			if err == nil && v.(string) != "value" {
+				err = errors.New("unexpected loaded value")
+			}
+			errs <- err
+		}()
+	}
+	ready.Wait()
+	waitForTest(t, entered, "loader to start")
+	// Give every goroutine time to join the in-flight load before
+	// releasing it, so the herd really coalesces.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		done.Wait()
+	}()
+	waitForTest(t, finished, "herd to finish")
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := atomic.LoadInt32(&loaderCalls); got != 1 {
+		t.Fatalf("loader called %d times, want 1", got)
+	}
+	var st Stats
+	c.Stats(&st)
+	if st.LoadSuccessCount != 1 {
+		t.Fatalf("LoadSuccessCount = %d, want 1 (stats: %+v)", st.LoadSuccessCount, st)
+	}
+	if st.LoadErrorCount != 0 {
+		t.Fatalf("LoadErrorCount = %d, want 0", st.LoadErrorCount)
+	}
+}
+
+// TestExpireAfterWriteStillExpires guards the config-gated clock skipping:
+// with expire-after-write configured, entries must actually expire.
+func TestExpireAfterWriteStillExpires(t *testing.T) {
+	mockTime := newMockTime()
+	currentTime = mockTime.now
+	defer func() { currentTime = time.Now }()
+
+	removed := make(chan Key, 1)
+	c := New(WithExpireAfterWrite(time.Second),
+		WithRemovalListener(func(k Key, v Value) { removed <- k }))
+	defer c.Close()
+
+	c.Put("k", "v")
+	mockTime.add(500 * time.Millisecond)
+	if v, ok := c.GetIfPresent("k"); !ok || v.(string) != "v" {
+		t.Fatalf("entry expired early: %v %v", v, ok)
+	}
+	// Access does not extend expire-after-write.
+	mockTime.add(600 * time.Millisecond)
+	if v, ok := c.GetIfPresent("k"); ok {
+		t.Fatalf("entry did not expire after write: %v", v)
+	}
+	select {
+	case k := <-removed:
+		if k.(string) != "k" {
+			t.Fatalf("removed key = %v, want k", k)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for expiry removal callback")
+	}
+}
+
+// TestExpireAfterAccessStillExpires guards the config-gated clock
+// skipping: with expire-after-access configured, access times must be
+// maintained and entries must expire once access stops.
+func TestExpireAfterAccessStillExpires(t *testing.T) {
+	mockTime := newMockTime()
+	currentTime = mockTime.now
+	defer func() { currentTime = time.Now }()
+
+	c := New(WithExpireAfterAccess(time.Second))
+	defer c.Close()
+
+	c.Put("k", "v")
+	// Each access within the window extends the entry's life.
+	for i := 0; i < 3; i++ {
+		mockTime.add(600 * time.Millisecond)
+		if v, ok := c.GetIfPresent("k"); !ok || v.(string) != "v" {
+			t.Fatalf("entry expired despite access %d: %v %v", i, v, ok)
+		}
+	}
+	mockTime.add(1100 * time.Millisecond)
+	if v, ok := c.GetIfPresent("k"); ok {
+		t.Fatalf("entry did not expire after access stopped: %v", v)
 	}
 }
 
