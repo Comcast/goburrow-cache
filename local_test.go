@@ -1013,3 +1013,103 @@ func (s *syncReloader) Reload(k Key, v Value, setFn func(Value, error)) {
 func (s *syncReloader) Close() error {
 	return nil
 }
+
+// TestGetAfterInvalidateLoadsFreshValue checks that Get never serves the
+// value of an entry that was invalidated but not yet removed.
+func TestGetAfterInvalidateLoadsFreshValue(t *testing.T) {
+	c := NewLoadingCache(func(k Key) (Value, error) {
+		return "fresh", nil
+	})
+	defer c.Close()
+
+	c.Put(1, "old")
+	c.Invalidate(1)
+	v, err := c.Get(1)
+	if err != nil || v != "fresh" {
+		t.Fatalf("Get after Invalidate = %v, %v; want fresh, nil", v, err)
+	}
+}
+
+// TestPutAfterInvalidateKeepsNewValue checks that a Put made before the
+// invalidated entry is removed is not lost along with it.
+func TestPutAfterInvalidateKeepsNewValue(t *testing.T) {
+	var mu sync.Mutex
+	var removed []Value
+	inserted := make(chan struct{})
+	c := New(
+		WithRemovalListener(func(k Key, v Value) {
+			mu.Lock()
+			removed = append(removed, v)
+			mu.Unlock()
+		}),
+		withInsertionListener(func(k Key, v Value) {
+			if v == "new" {
+				close(inserted)
+			}
+		}))
+	defer c.Close()
+
+	c.Put(1, "old")
+	c.Invalidate(1)
+	c.Put(1, "new")
+	if v, ok := c.GetIfPresent(1); !ok || v != "new" {
+		t.Fatalf("GetIfPresent before removal = %v, %v; want new, true", v, ok)
+	}
+
+	// Events are processed in order, so once "new" is inserted the old
+	// entry's write and delete events have been processed too.
+	waitForTest(t, inserted, "insertion of the new value")
+	if v, ok := c.GetIfPresent(1); !ok || v != "new" {
+		t.Fatalf("GetIfPresent after removal = %v, %v; want new, true", v, ok)
+	}
+	if n := c.Size(); n != 1 {
+		t.Fatalf("Size = %d, want 1", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, v := range removed {
+		if v != "old" {
+			t.Fatalf("removal listener got %v, want only old", v)
+		}
+	}
+}
+
+// TestInvalidateThenGetConcurrent checks under concurrency that once a
+// goroutine's Invalidate returns, its own later Get never returns the value
+// it wrote just before invalidating.
+func TestInvalidateThenGetConcurrent(t *testing.T) {
+	type token struct{ id int }
+	// The maximum size stays well above the 16 keys used, so writes are
+	// never deferred for capacity, while TinyLFU's 10-entry admission window
+	// keeps moving entries into its main space.
+	for _, policy := range []string{"lru", "slru", "tinylfu"} {
+		t.Run(policy, func(t *testing.T) {
+			// Values of one key must share a type (entry.value is an
+			// atomic.Value), so the loader returns a token too.
+			loaded := &token{id: -1}
+			c := NewLoadingCache(func(k Key) (Value, error) {
+				return loaded, nil
+			}, WithPolicy(policy), WithMaximumSize(1000))
+			defer c.Close()
+
+			var wg sync.WaitGroup
+			for g := 0; g < 8; g++ {
+				wg.Add(1)
+				go func(g int) {
+					defer wg.Done()
+					for i := 0; i < 2000; i++ {
+						k := (g + i) % 16
+						tok := &token{id: i}
+						c.Put(k, tok)
+						c.Invalidate(k)
+						if v, _ := c.Get(k); v == tok {
+							t.Errorf("Get(%d) returned the value written before Invalidate", k)
+							return
+						}
+					}
+				}(g)
+			}
+			wg.Wait()
+		})
+	}
+}

@@ -30,6 +30,9 @@ type Cache interface {
 	Put(Key, Value)
 
 	// Invalidate discards cached value of the given Key.
+	// When the cache is at its maximum size, a key added just before
+	// Invalidate may not be stored yet; it is then not invalidated and
+	// may appear in the cache afterwards.
 	Invalidate(Key)
 
 	// InvalidateAll discards all entries.

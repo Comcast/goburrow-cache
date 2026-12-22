@@ -158,13 +158,17 @@ func (c *localCache) Put(k Key, v Value) {
 	h := sum(k)
 	en := c.cache.get(k, h)
 	now := c.nowNanoIfNeeded(c.needWriteTime || c.needAccessTime)
-	if en == nil {
+	if en == nil || en.getInvalidated() {
+		// New key, or the entry was invalidated and is awaiting removal:
+		// never write into an invalidated entry, add a new one instead.
+		replacing := en != nil
 		en = newEntry(k, v, h)
 		c.setEntryWriteTime(en, now)
 		c.setEntryAccessTime(en, now)
 		// Add to the cache directly so the new value is available immediately.
 		// However, only do this within the cache capacity (approximately).
-		if c.cap == 0 || c.cache.len() < c.cap {
+		// Replacing an invalidated entry does not grow the cache.
+		if replacing || c.cap == 0 || c.cache.len() < c.cap {
 			cen := c.cache.getOrSet(en)
 			if cen != nil {
 				cen.setValue(v)
@@ -203,7 +207,8 @@ func (c *localCache) InvalidateAll() {
 func (c *localCache) Get(k Key) (Value, error) {
 	h := sum(k)
 	en := c.cache.get(k, h)
-	if en == nil {
+	if en == nil || en.getInvalidated() {
+		// An invalidated entry is awaiting removal; never serve its value.
 		c.stats.RecordMisses(1)
 		return c.load(k, h)
 	}
@@ -273,7 +278,7 @@ func (c *localCache) Refresh(k Key) {
 	}
 	h := sum(k)
 	en := c.cache.get(k, h)
-	if en == nil {
+	if en == nil || en.getInvalidated() {
 		c.load(k, h)
 	} else {
 		c.refreshAsync(en)
@@ -289,7 +294,7 @@ func (c *localCache) RefreshIfModifiedAfter(k Key, modifiedTime int64) {
 	}
 	h := sum(k)
 	en := c.cache.get(k, h)
-	if en == nil {
+	if en == nil || en.getInvalidated() {
 		c.load(k, h)
 	} else {
 		// Only refresh if the data was modified after the entry was last loaded
@@ -385,6 +390,17 @@ func (c *localCache) sendEvent(typ event, en *entry) {
 
 // This function must only be called from processEntries goroutine.
 func (c *localCache) write(en *entry) {
+	if en.getInvalidated() {
+		// en was invalidated before this write was processed: never
+		// (re)admit it. Finish removing it instead, including from the map
+		// when no policy list holds it yet (its delete event may already
+		// have been processed as a no-op), so it cannot linger there.
+		c.remove(en)
+		if c.cache.delete(en) && c.onRemoval != nil {
+			c.onRemoval(en.key, en.getValue())
+		}
+		return
+	}
 	ren := c.accessQueue.write(en)
 	c.writeQueue.write(en)
 	if c.onInsertion != nil {
@@ -492,7 +508,7 @@ func (c *localCache) load(k Key, h uint64) (Value, error) {
 
 // refreshAsync reloads value in a go routine or using custom executor if defined.
 func (c *localCache) refreshAsync(en *entry) bool {
-	if en.getLoading() {
+	if en.getLoading() || en.getInvalidated() {
 		return false
 	}
 	if en.setLoading(true) {

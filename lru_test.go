@@ -273,3 +273,16 @@ func createLRUEntries(n int) []*entry {
 	}
 	return en
 }
+
+// TestSLRUMaximumSizeOne checks that a 1-entry SLRU, whose protected
+// segment has no room, demotes promoted entries instead of growing.
+func TestSLRUMaximumSizeOne(t *testing.T) {
+	s := lruTest{t: t}
+	s.slru.init(&s.c, 1)
+	for i := 0; i < 3; i++ {
+		en := newEntry(i, fmt.Sprintf("%d", i), sum(i))
+		s.slru.write(en)
+		s.slru.access(en)
+		s.assertSLRULen(0, 1)
+	}
+}
