@@ -144,20 +144,38 @@ func (c *cache) get(k Key, h uint64) *entry {
 	return nil
 }
 
+// getOrSet stores v and returns nil, unless a live entry already exists for
+// v.key, which is returned instead. An invalidated entry still in the map
+// (awaiting removal by processEntries) is replaced by v, so new values are
+// never written into it and lost when it is removed.
 func (c *cache) getOrSet(v *entry) *entry {
 	seg := c.segment(v.hash)
-	en, ok := seg.LoadOrStore(v.key, v)
-	if ok {
-		return en.(*entry)
+	for {
+		en, loaded := seg.LoadOrStore(v.key, v)
+		if !loaded {
+			atomic.AddInt64(&c.size, 1)
+			return nil
+		}
+		cen := en.(*entry)
+		if cen == v || !cen.getInvalidated() {
+			return cen
+		}
+		// Replacing keeps the entry count unchanged.
+		if seg.CompareAndSwap(v.key, cen, v) {
+			return nil
+		}
 	}
-	atomic.AddInt64(&c.size, 1)
-	return nil
 }
 
-func (c *cache) delete(v *entry) {
-	seg := c.segment(v.hash)
-	seg.Delete(v.key)
-	atomic.AddInt64(&c.size, -1)
+// delete removes v from the map only if v itself is still mapped to its
+// key, so removing a replaced invalidated entry cannot delete its
+// replacement. It reports whether v was removed.
+func (c *cache) delete(v *entry) bool {
+	if c.segment(v.hash).CompareAndDelete(v.key, v) {
+		atomic.AddInt64(&c.size, -1)
+		return true
+	}
+	return false
 }
 
 func (c *cache) len() int {

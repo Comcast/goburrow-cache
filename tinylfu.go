@@ -39,20 +39,31 @@ func (l *tinyLFU) write(en *entry) *entry {
 		return l.slru.write(en)
 	}
 	l.increase(en.hash)
-	candidate := l.lru.write(en)
+	l.lru.add(en)
+	// The candidate leaves the admission window but stays in the cache map
+	// while it moves to the main space, so it never briefly disappears
+	// (an Invalidate in that gap would find nothing to invalidate).
+	candidate := l.lru.popOverflow()
 	if candidate == nil {
 		return nil
 	}
+	if candidate.getInvalidated() {
+		// Do not admit an invalidated entry to the main space; it is
+		// reported as removed instead.
+		l.lru.cache.delete(candidate)
+		return candidate
+	}
 	victim := l.slru.victim()
 	if victim == nil {
-		return l.slru.write(candidate)
+		return l.slru.admit(candidate)
 	}
 	// Determine one going to be evicted
 	candidateFreq := l.estimate(candidate.hash)
 	victimFreq := l.estimate(victim.hash)
 	if candidateFreq > victimFreq {
-		return l.slru.write(candidate)
+		return l.slru.admit(candidate)
 	}
+	l.lru.cache.delete(candidate)
 	return candidate
 }
 
