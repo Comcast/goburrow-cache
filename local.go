@@ -153,8 +153,13 @@ func (c *localCache) GetIfPresent(k Key) (Value, bool) {
 	return en.getValue(), true
 }
 
-// Put adds new entry to entries list.
+// Put adds new entry to entries list. A nil v invalidates k instead, as nil
+// values are never stored.
 func (c *localCache) Put(k Key, v Value) {
+	if v == nil {
+		c.Invalidate(k)
+		return
+	}
 	h := sum(k)
 	en := c.cache.get(k, h)
 	now := c.nowNanoIfNeeded(c.needWriteTime || c.needAccessTime)
@@ -467,6 +472,9 @@ func (c *localCache) load(k Key, h uint64) (Value, error) {
 		if err != nil {
 			return nil, err
 		}
+		if v == nil {
+			return nil, ErrNilValue
+		}
 		return &loadResult{value: v}, nil
 	})
 	now := currentTime()
@@ -523,14 +531,17 @@ func (c *localCache) refreshAsync(en *entry) bool {
 	return false
 }
 
-// refresh reloads value for the given key. If loader returns an error,
-// that error will be omitted. Otherwise, the entry value will be updated.
+// refresh reloads value for the given key. If loader returns an error or a
+// nil value, the old value is kept. Otherwise, the entry value will be updated.
 // This function would only be called by refreshAsync.
 func (c *localCache) refresh(en *entry) {
 	defer en.setLoading(false)
 
 	start := currentTime()
 	v, err := c.loader(en.key)
+	if err == nil && v == nil {
+		err = ErrNilValue
+	}
 	now := currentTime()
 	loadTime := now.Sub(start)
 	if err == nil {
@@ -551,6 +562,9 @@ func (c *localCache) reload(en *entry) {
 		defer en.setLoading(false)
 		now := currentTime()
 		loadTime := now.Sub(start)
+		if err == nil && newValue == nil {
+			err = ErrNilValue
+		}
 		if err == nil {
 			en.setValue(newValue)
 			c.setEntryWriteTime(en, now.UnixNano())
