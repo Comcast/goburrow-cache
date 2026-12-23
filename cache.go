@@ -2,6 +2,12 @@
 // including support for LRU, Segmented LRU and TinyLFU.
 package cache
 
+import "errors"
+
+// ErrNilValue is returned by Get when the loader returns a nil value with a
+// nil error. Nil values are never stored in the cache.
+var ErrNilValue = errors.New("cache: loader returned nil value")
+
 // Key is any value which is comparable.
 // See http://golang.org/ref/spec#Comparison_operators for details.
 type Key interface{}
@@ -27,6 +33,7 @@ type Cache interface {
 
 	// Put associates value with Key. If a value is already associated
 	// with Key, the old one will be replaced with Value.
+	// Nil values are not stored: Put(k, nil) behaves like Invalidate(k).
 	Put(Key, Value)
 
 	// Invalidate discards cached value of the given Key.
@@ -74,6 +81,9 @@ type LoadingCache interface {
 }
 
 // LoaderFunc retrieves the value corresponding to given Key.
+// It must not return a nil value with a nil error: Get returns ErrNilValue
+// in that case, and a refresh keeps the previous value. Both are recorded
+// as load errors.
 type LoaderFunc func(Key) (Value, error)
 
 // Reloader specifies how cache loader is run to refresh value for the given Key.
@@ -81,6 +91,7 @@ type LoaderFunc func(Key) (Value, error)
 type Reloader interface {
 	// Reload should reload the value asynchronously.
 	// Application must call setFunc to set new value or error.
+	// A nil value with a nil error is treated as ErrNilValue and the old value is kept.
 	Reload(key Key, oldValue Value, setFunc func(Value, error))
 	// Close shuts down all running tasks. Currently, the error returned is not being used.
 	Close() error

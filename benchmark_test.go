@@ -117,6 +117,34 @@ func BenchmarkLoadingCacheConcurrentMiss(b *testing.B) {
 	b.ReportMetric(float64(loaderCalls)/float64(b.N), "loader-calls/op")
 }
 
+// BenchmarkTypedLoadingCacheConcurrentMiss measures the typed API on the same
+// thundering-herd workload as BenchmarkLoadingCacheConcurrentMiss.
+func BenchmarkTypedLoadingCacheConcurrentMiss(b *testing.B) {
+	const concurrency = 50
+	var loaderCalls int64
+	loader := func(k string) (string, error) {
+		atomic.AddInt64(&loaderCalls, 1)
+		time.Sleep(1 * time.Millisecond)
+		return k, nil
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c := NewTypedLoadingCache(loader, WithMaximumSize(testMaxSize))
+		var wg sync.WaitGroup
+		wg.Add(concurrency)
+		for j := 0; j < concurrency; j++ {
+			go func() {
+				defer wg.Done()
+				c.Get("shared-key")
+			}()
+		}
+		wg.Wait()
+		c.Close()
+	}
+	b.ReportMetric(float64(loaderCalls)/float64(b.N), "loader-calls/op")
+}
+
 // BenchmarkZipfStringKeys is BenchmarkZipf with string keys, so the XXH3
 // string hashing path is measured at cache level, not just in isolation.
 // Keys and the access sequence are pre-generated outside the timed loop;
@@ -220,6 +248,73 @@ func benchmarkHitOnly[K comparable](b *testing.B, keys []K) {
 			}
 		}
 	})
+}
+
+// BenchmarkTypedHitOnlyParallel is the typed equivalent of
+// BenchmarkHitOnlyParallel.
+func BenchmarkTypedHitOnlyParallel(b *testing.B) {
+	b.Run("IntKeys", func(b *testing.B) {
+		keys := make([]int, testMaxSize)
+		for i := range keys {
+			keys[i] = i
+		}
+		benchmarkTypedHitOnly(b, keys)
+	})
+	b.Run("StringKeys", func(b *testing.B) {
+		keys := make([]string, testMaxSize)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("cache-key-%05d", i)
+		}
+		benchmarkTypedHitOnly(b, keys)
+	})
+}
+
+func benchmarkTypedHitOnly[K comparable](b *testing.B, keys []K) {
+	var inserted int64
+	c := NewTypedCache[K, int](WithMaximumSize(2*len(keys)),
+		withInsertionListener(func(Key, Value) {
+			atomic.AddInt64(&inserted, 1)
+		}))
+	defer c.Close()
+	for i, k := range keys {
+		c.Put(k, i)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt64(&inserted) < int64(len(keys)) {
+		if time.Now().After(deadline) {
+			b.Fatal("timed out waiting for cache to populate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var seed uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := int(atomic.AddUint64(&seed, 97))
+		for pb.Next() {
+			k := keys[i&(len(keys)-1)]
+			i++
+			if _, ok := c.GetIfPresent(k); !ok {
+				b.Error("expected hit, got miss")
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkTypedGetAllValues(b *testing.B) {
+	c := NewTypedCache[int, int](WithMaximumSize(testMaxSize))
+	defer c.Close()
+	for i := 0; i < testMaxSize; i++ {
+		c.Put(i, i)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = c.GetAllValues()
+	}
 }
 
 func printStats(b *testing.B, c Cache, start time.Time) {

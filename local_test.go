@@ -613,6 +613,55 @@ func TestLoadingRefresh(t *testing.T) {
 	}
 }
 
+func TestNilValues(t *testing.T) {
+	var returnNil atomic.Bool
+	c := NewLoadingCache(func(key Key) (Value, error) {
+		if returnNil.Load() {
+			return nil, nil
+		}
+		return "loaded", nil
+	})
+	defer c.Close()
+
+	// Put(k, nil) invalidates instead of storing nil.
+	c.Put("p", 1)
+	c.Put("p", nil)
+	if v, ok := c.GetIfPresent("p"); ok {
+		t.Fatalf("expect nil Put to invalidate, got %v", v)
+	}
+
+	// A loader returning nil is a load error and is not cached.
+	returnNil.Store(true)
+	if v, err := c.Get("g"); err != ErrNilValue || v != nil {
+		t.Fatalf("expect (nil, ErrNilValue), got (%v, %v)", v, err)
+	}
+	if _, ok := c.GetIfPresent("g"); ok {
+		t.Fatal("expect nil loader result not cached")
+	}
+
+	// An async refresh returning nil keeps the old value.
+	returnNil.Store(false)
+	if _, err := c.Get("r"); err != nil {
+		t.Fatal(err)
+	}
+	returnNil.Store(true)
+	c.Refresh("r")
+	var st Stats
+	for deadline := time.Now().Add(time.Second); ; {
+		c.Stats(&st)
+		if st.LoadErrorCount == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for refresh, stats: %s", st.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if v, ok := c.GetIfPresent("r"); !ok || v != "loaded" {
+		t.Fatalf("expect old value kept after nil refresh, got (%v, %v)", v, ok)
+	}
+}
+
 func TestCloseMultiple(t *testing.T) {
 	c := New()
 	start := make(chan bool)
