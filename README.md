@@ -88,7 +88,7 @@ func main() {
 }
 ```
 
-For automatic load-on-miss caching with `singleflight` coalescing and `RefreshIfModifiedAfter`, use `cache.NewTypedLoadingCache(loader, opts...)`; see `ExampleNewTypedLoadingCache` in [typed_cache_example_test.go](typed_cache_example_test.go). The original untyped constructors `cache.New(opts...)` and `cache.NewLoadingCache(loader, opts...)` remain unchanged.
+For automatic load-on-miss caching with `singleflight` coalescing and `RefreshIfModifiedAfter`, use `cache.NewTypedLoadingCache(loader, opts...)`; see the executable [typed loading-cache example](example/main.go). The original untyped constructors `cache.New(opts...)` and `cache.NewLoadingCache(loader, opts...)` remain unchanged.
 
 ## Performance & Traces
 
